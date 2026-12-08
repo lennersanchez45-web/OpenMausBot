@@ -150,3 +150,43 @@ jobs:
             android-app/app/src/main/assets/runtime/runtime-manifest.json
           if-no-files-found: error
           retention-days: 14
+
+      # Emulator evidence: Lenner's APK is ARM64 and the x86_64 CI emulator
+      # cannot exec its aarch64 libnode.so, so build a throwaway x86_64 test
+      # APK (same code/runtime, Termux Node x86_64) only to validate startup.
+      - name: Enable KVM for emulator
+        shell: bash
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Build x86_64 emulator test APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          TERMUX_ARCH=x86_64 bash scripts/android/fetch-termux-node.sh android-app/app/src/main/jniLibs/x86_64
+          test -s android-app/app/src/main/jniLibs/x86_64/libnode.so
+          cd android-app
+          gradle --no-daemon --stacktrace :app:assembleDebug -PombAbi=x86_64
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/app-emulator-x86_64.apk"
+          unzip -l "$GITHUB_WORKSPACE/app-emulator-x86_64.apk" | grep -q 'lib/x86_64/libnode.so'
+
+      - name: Emulator smoke test (API 33, screenshot + logcat)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          profile: Nexus 6
+          disable-animations: true
+          script: bash scripts/android/emulator-smoke.sh "$GITHUB_WORKSPACE/app-emulator-x86_64.apk" "$GITHUB_WORKSPACE/emulator-evidence"
+
+      - name: Upload emulator evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openmausbot-emulator-evidence-${{ github.sha }}
+          path: emulator-evidence/
+          if-no-files-found: warn
+          retention-days: 14
