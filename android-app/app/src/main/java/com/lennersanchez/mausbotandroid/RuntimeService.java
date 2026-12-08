@@ -247,7 +247,7 @@ public final class RuntimeService extends Service {
         if (line == null) {
             return;
         }
-        for (String part : line.split("\R")) {
+        for (String part : line.split("\\R")) {
             logTail.addLast(part);
             while (logTail.size() > MAX_LOG_LINES) {
                 logTail.removeFirst();
