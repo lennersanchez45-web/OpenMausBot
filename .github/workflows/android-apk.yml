@@ -1,4 +1,4 @@
-name: Android APK (debug)
+name: Android APK (debug, runtime incluido)
 
 on:
   push:
@@ -6,6 +6,18 @@ on:
       - android-termux
     paths:
       - "android-app/**"
+      - "scripts/android/**"
+      - "scripts/bundle-server.mjs"
+      - "server/**"
+      - "src/**"
+      - "shared/**"
+      - "skills/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "vite.config.ts"
+      - "index.html"
+      - "rail.html"
       - ".github/workflows/android-apk.yml"
   workflow_dispatch:
 
@@ -18,12 +30,75 @@ concurrency:
 
 jobs:
   assemble-debug:
-    name: Assemble debug APK
+    name: Assemble debug APK with embedded runtime
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack enable
+          corepack prepare pnpm@10.33.0 --activate
+          pnpm --version
+
+      - name: Install dependencies (no Electron download)
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm rebuild esbuild || true
+          pnpm exec esbuild --version
+
+      - name: Build web UI
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm exec vite build
+          test -s dist/index.html
+          du -sh dist
+
+      - name: Build server bundle (sin enterprise)
+        shell: bash
+        env:
+          OMB_SKIP_ENTERPRISE: "1"
+        run: |
+          set -euo pipefail
+          pnpm build:server
+          test -s dist-server/openmausbot.js
+          test -s dist-server/index.js
+          test ! -e dist-server/enterprise
+          du -sh dist-server
+
+      - name: Package runtime.zip payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/android/package-runtime.mjs
+          ls -lh android-app/app/src/main/assets/runtime/
+          cat android-app/app/src/main/assets/runtime/runtime-manifest.json
+          unzip -l android-app/app/src/main/assets/runtime/runtime.zip | head -40
+          if unzip -l android-app/app/src/main/assets/runtime/runtime.zip | grep -E 'enterprise/|node_modules/'; then
+            echo "runtime.zip must not contain enterprise/ or node_modules/" >&2
+            exit 1
+          fi
+
+      - name: Fetch Node 24 Android ARM64 (Termux, verificado)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq patchelf
+          bash scripts/android/fetch-termux-node.sh android-app/app/src/main/jniLibs/arm64-v8a
+          test -s android-app/app/src/main/jniLibs/arm64-v8a/libnode.so
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -61,6 +136,9 @@ jobs:
           test -s "$APK"
           ls -lh "$APK"
           sha256sum "$APK" | tee app-debug.apk.sha256
+          unzip -l "$APK" | grep -E 'assets/runtime/|lib/arm64-v8a/' || true
+          unzip -l "$APK" | grep -q 'assets/runtime/runtime.zip'
+          unzip -l "$APK" | grep -q 'lib/arm64-v8a/libnode.so'
 
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
@@ -69,5 +147,6 @@ jobs:
           path: |
             android-app/app/build/outputs/apk/debug/app-debug.apk
             android-app/app-debug.apk.sha256
+            android-app/app/src/main/assets/runtime/runtime-manifest.json
           if-no-files-found: error
           retention-days: 14
