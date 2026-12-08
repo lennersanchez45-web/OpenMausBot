@@ -18,12 +18,13 @@
 # Usage: fetch-termux-node.sh [output-jniLibs-dir]
 # Env:   TERMUX_REPO (default https://packages.termux.dev/apt/termux-main)
 #        NODE_PACKAGE (default nodejs-lts)
+#        TERMUX_ARCH (default aarch64; x86_64 builds the emulator test APK)
 set -euo pipefail
 
 OUT_DIR="${1:-android-app/app/src/main/jniLibs/arm64-v8a}"
 REPO="${TERMUX_REPO:-https://packages.termux.dev/apt/termux-main}"
 PACKAGE="${NODE_PACKAGE:-nodejs-lts}"
-ARCH="aarch64"
+ARCH="${TERMUX_ARCH:-aarch64}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -117,7 +118,7 @@ NODE_BIN="$PREFIX_DIR/bin/node"
 [ -f "$NODE_BIN" ] || { echo "usr/bin/node not found in $PACKAGE" >&2; exit 1; }
 
 NODE_VERSION="$("$NODE_BIN" --version 2>/dev/null || true)"
-echo "Termux node binary present (host cannot run aarch64: version probe='${NODE_VERSION:-n/a}')"
+echo "Termux node binary present (arch=$ARCH, version probe='${NODE_VERSION:-n/a}')"
 
 # Stage node as libnode.so and every shared library it may need, renamed to
 # lib*.so so Android extracts them into nativeLibraryDir.

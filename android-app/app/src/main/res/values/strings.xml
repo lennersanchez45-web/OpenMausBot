@@ -3,4 +3,6 @@
     <string name="app_name">MausBot Android</string>
     <string name="starting">Encendiendo el entorno interno…</string>
     <string name="retry">Reintentar</string>
+    <string name="copy_diagnostic">Copiar diagnóstico</string>
+    <string name="diagnostic_copied">Diagnóstico copiado</string>
 </resources>

@@ -21,7 +21,10 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class RuntimeService extends Service {
@@ -29,12 +32,15 @@ public final class RuntimeService extends Service {
     private static final String TAG = "MausBotRuntime";
     private static final String CHANNEL_ID = "runtime";
     private static final int NOTIFICATION_ID = 8799;
-    private static final int MAX_RESTARTS = 5;
+    private static final int MAX_RESTARTS = 3;
+    private static final int MAX_LOG_LINES = 120;
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile Process process;
     private volatile Thread worker;
     private PowerManager.WakeLock wakeLock;
+    private final Deque<String> logTail = new ArrayDeque<>();
+    private volatile Integer lastExitCode;
 
     static void start(Context context) {
         Intent intent = new Intent(context, RuntimeService.class);
@@ -86,7 +92,9 @@ public final class RuntimeService extends Service {
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
         }
-        RuntimeState.set(RuntimeState.Phase.STOPPED, "Servicio detenido");
+        if (RuntimeState.snapshot().phase != RuntimeState.Phase.ERROR) {
+            publish(RuntimeState.Phase.STOPPED, "Servicio detenido");
+        }
         super.onDestroy();
     }
 
@@ -101,48 +109,81 @@ public final class RuntimeService extends Service {
         }
         BootstrapManager bootstrap = new BootstrapManager(this);
         int restarts = 0;
+        boolean failed = false;
         while (running.get()) {
             try {
-                RuntimeState.set(RuntimeState.Phase.BOOTSTRAPPING,
+                publish(RuntimeState.Phase.BOOTSTRAPPING,
                         "Preparando el entorno interno…");
                 File runtime = bootstrap.ensureRuntime();
+                appendLog("runtime listo: " + runtime.getAbsolutePath());
                 File node = nodeExecutable();
                 if (!node.isFile()) {
                     throw new IOException(
-                            "Node runtime missing: package jniLibs/arm64-v8a/libnode.so "
-                                    + "(Android ARM64, Node >= 24) before building the APK.");
+                            "Node runtime missing: " + node.getAbsolutePath()
+                                    + " (nativeLibraryDir=" + getApplicationInfo().nativeLibraryDir + ")");
                 }
-                RuntimeState.set(RuntimeState.Phase.STARTING, "Arrancando el panel…");
+                publish(RuntimeState.Phase.STARTING, "Probando Node interno…");
+                preflightNode(bootstrap, node);
+                publish(RuntimeState.Phase.STARTING, "Arrancando el panel…");
                 process = startNode(bootstrap, runtime, node);
                 pumpOutput(process, bootstrap.logFile());
                 boolean ready = waitForHealth(process);
                 if (ready) {
-                    RuntimeState.set(RuntimeState.Phase.READY, PANEL_URL);
+                    publish(RuntimeState.Phase.READY, PANEL_URL);
                     updateNotification("Panel listo en este teléfono");
                     restarts = 0;
+                } else if (process.isAlive()) {
+                    appendLog("healthcheck timeout: el panel no respondió en 90 s; deteniendo Node");
+                    process.destroy();
+                    if (!process.waitFor(5, TimeUnit.SECONDS)) {
+                        process.destroyForcibly();
+                    }
                 }
                 int exitCode = process.waitFor();
+                lastExitCode = exitCode;
+                appendLog("Node terminó con exit code " + exitCode);
                 if (!running.get()) {
                     break;
                 }
                 restarts++;
-                String message = "El proceso interno terminó (código " + exitCode + ")";
+                String message = ready
+                        ? "El panel se cerró (código " + exitCode + ")"
+                        : "Node no levantó el panel (código " + exitCode + ")";
                 Log.w(TAG, message);
                 if (restarts > MAX_RESTARTS) {
-                    RuntimeState.set(RuntimeState.Phase.ERROR,
-                            message + ". Revisá los registros y tocá Reintentar.");
+                    failed = true;
+                    publish(RuntimeState.Phase.ERROR,
+                            message + ". Tocá Reintentar o copiá el diagnóstico.");
+                    updateNotification("Error al arrancar: revisá la app");
                     break;
                 }
-                RuntimeState.set(RuntimeState.Phase.STARTING,
+                publish(RuntimeState.Phase.STARTING,
                         message + ". Reintentando (" + restarts + "/" + MAX_RESTARTS + ")…");
-                Thread.sleep(Math.min(30_000L, 2_000L * restarts));
+                Thread.sleep(Math.min(15_000L, 2_000L * restarts));
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 break;
             } catch (Exception error) {
                 Log.e(TAG, "Runtime failed", error);
-                RuntimeState.set(RuntimeState.Phase.ERROR,
-                        error.getMessage() == null ? error.toString() : error.getMessage());
+                appendLog("error de arranque: " + error);
+                restarts++;
+                if (running.get() && restarts <= MAX_RESTARTS) {
+                    publish(RuntimeState.Phase.STARTING,
+                            "Error de arranque: " + messageOf(error)
+                                    + ". Reintentando (" + restarts + "/" + MAX_RESTARTS + ")…");
+                    try {
+                        Thread.sleep(Math.min(15_000L, 2_000L * restarts));
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    continue;
+                }
+                failed = true;
+                publish(RuntimeState.Phase.ERROR,
+                        "Error de arranque: " + messageOf(error)
+                                + ". Tocá Reintentar o copiá el diagnóstico.");
+                updateNotification("Error al arrancar: revisá la app");
                 break;
             } finally {
                 Process current = process;
@@ -156,7 +197,70 @@ public final class RuntimeService extends Service {
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
         }
-        stopSelf();
+        if (!failed) {
+            stopSelf();
+        }
+    }
+
+    private void preflightNode(BootstrapManager bootstrap, File node) throws Exception {
+        ProcessBuilder builder = new ProcessBuilder(node.getAbsolutePath(), "--version");
+        builder.redirectErrorStream(true);
+        applyEnvironment(builder, bootstrap, bootstrap.runtimeDir());
+        Process probe = builder.start();
+        StringBuilder output = new StringBuilder();
+        Thread reader = new Thread(() -> {
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(
+                    probe.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = in.readLine()) != null) {
+                    synchronized (output) {
+                        output.append(line).append('\n');
+                    }
+                    appendLog("node --version: " + line);
+                }
+            } catch (IOException ignored) {
+            }
+        }, "mausbot-node-preflight");
+        reader.setDaemon(true);
+        reader.start();
+        if (!probe.waitFor(15, TimeUnit.SECONDS)) {
+            probe.destroyForcibly();
+            throw new IOException("Node interno no respondió a --version en 15 s");
+        }
+        reader.join(2_000L);
+        lastExitCode = probe.exitValue();
+        if (probe.exitValue() != 0) {
+            throw new IOException("Node interno falló --version (código "
+                    + probe.exitValue() + "): " + output.toString().trim());
+        }
+    }
+
+    private static String messageOf(Exception error) {
+        return error.getMessage() == null ? error.toString() : error.getMessage();
+    }
+
+    private void publish(RuntimeState.Phase phase, String detail) {
+        RuntimeState.set(phase, detail, lastExitCode, logTailText());
+    }
+
+    private synchronized void appendLog(String line) {
+        if (line == null) {
+            return;
+        }
+        for (String part : line.split("\R")) {
+            logTail.addLast(part);
+            while (logTail.size() > MAX_LOG_LINES) {
+                logTail.removeFirst();
+            }
+        }
+        RuntimeState.Snapshot current = RuntimeState.snapshot();
+        if (current.phase != RuntimeState.Phase.READY) {
+            RuntimeState.set(current.phase, current.detail, lastExitCode, logTailText());
+        }
+    }
+
+    private synchronized String logTailText() {
+        return String.join("\n", logTail);
     }
 
     private File nodeExecutable() {
@@ -195,12 +299,36 @@ public final class RuntimeService extends Service {
                 "--data-dir", data.getAbsolutePath());
         builder.directory(runtime);
         builder.redirectErrorStream(true);
-        Map<String, String> env = builder.environment();
+        applyEnvironment(builder, bootstrap, runtime);
+        return builder.start();
+    }
+
+    private void applyEnvironment(ProcessBuilder builder, BootstrapManager bootstrap,
+                                  File runtime) throws IOException {
+        File home = bootstrap.homeDir();
+        File data = bootstrap.dataDir();
+        File prefix = new File(getFilesDir(), "usr");
+        File tmp = new File(getFilesDir(), "tmp");
+        mkdirs(home);
+        mkdirs(data);
+        mkdirs(tmp);
+        mkdirs(new File(prefix, "bin"));
+        mkdirs(new File(prefix, "lib"));
+        mkdirs(new File(prefix, "etc"));
+        mkdirs(new File(prefix, "share"));
+        mkdirs(new File(prefix, "tmp"));
         String nativeDir = getApplicationInfo().nativeLibraryDir;
+        Map<String, String> env = builder.environment();
         env.put("HOME", home.getAbsolutePath());
-        env.put("TMPDIR", getCacheDir().getAbsolutePath());
-        env.put("PATH", new File(runtime, "bin").getAbsolutePath() + ":" + nativeDir + ":/system/bin");
+        env.put("PREFIX", prefix.getAbsolutePath());
+        env.put("TMPDIR", tmp.getAbsolutePath());
+        env.put("XDG_CACHE_HOME", new File(home, ".cache").getAbsolutePath());
+        env.put("XDG_CONFIG_HOME", new File(home, ".config").getAbsolutePath());
+        env.put("XDG_DATA_HOME", new File(home, ".local/share").getAbsolutePath());
+        env.put("PATH", new File(runtime, "bin").getAbsolutePath() + ":"
+                + new File(prefix, "bin").getAbsolutePath() + ":" + nativeDir + ":/system/bin");
         env.put("LD_LIBRARY_PATH", nativeDir);
+        env.put("LANG", "C.UTF-8");
         env.put("OMB_DATA_DIR", data.getAbsolutePath());
         env.put("OMB_HOST", "127.0.0.1");
         env.put("OMB_PORT", "8799");
@@ -214,7 +342,6 @@ public final class RuntimeService extends Service {
         env.put("OMB_DISABLE_CUA", "1");
         env.put("OMB_DISABLE_DUCKDB", "1");
         env.put("OMB_DISABLE_ENTERPRISE", "1");
-        return builder.start();
     }
 
     private void pumpOutput(Process current, File logFile) {
@@ -225,6 +352,7 @@ public final class RuntimeService extends Service {
                 String line;
                 while ((line = reader.readLine()) != null) {
                     Log.i(TAG, line);
+                    appendLog(line);
                     log.write(line);
                     log.write('\n');
                     log.flush();
@@ -238,7 +366,7 @@ public final class RuntimeService extends Service {
     }
 
     private boolean waitForHealth(Process current) throws InterruptedException {
-        long deadline = System.currentTimeMillis() + 120_000L;
+        long deadline = System.currentTimeMillis() + 90_000L;
         while (running.get() && current.isAlive()
                 && System.currentTimeMillis() < deadline) {
             if (healthCheck()) {
