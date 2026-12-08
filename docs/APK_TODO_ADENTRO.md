@@ -7,10 +7,11 @@ de Termux instalado y sin scripts sueltos para el usuario.
 
 Estado honesto de esta etapa: existe el proyecto Android
 (`android-app/`) con arranque automático, bootstrap interno, servicio en
-primer plano, healthcheck, reintentos, logs y WebView al panel. **No** existe
-todavía una APK compilada ni probada en teléfono: el entorno donde se
-escribió esto no tiene Java, Gradle ni Android SDK, y faltan empaquetar el
-binario Node ARM64 y el payload server/UI. No afirmar lo contrario.
+primer plano, healthcheck, reintentos, logs y WebView al panel, y el
+workflow de GitHub Actions ya compila una APK debug shell. El workflow
+también construye el payload server/UI y descarga Node 24 ARM64 verificado
+para empaquetarlos dentro; hasta que esa corrida termine bien y se pruebe
+en teléfono, **no** afirmar que la APK funcional completa existe.
 
 ## Cómo funciona el arranque automático
 
@@ -21,8 +22,9 @@ Usuario abre la APK
        -> BootstrapManager: extrae assets/runtime/runtime.zip a
           files/runtime/ (solo primera vez o si cambia la versión;
           files/data/ del usuario se conserva)
-       -> ejecuta nativeLibraryDir/libnode.so --experimental-strip-types
-          files/runtime/server/openmausbot.ts
+       -> ejecuta nativeLibraryDir/libnode.so
+          files/runtime/server/openmausbot.js serve --local
+          (OMB_STATIC_DIR=files/runtime/ui, OMB_SKILLS_DIR=files/runtime/skills)
           (127.0.0.1:8799, OMB_PROFILE=termux, OMB_RUNTIME=android-apk,
            flags que desactivan Electron/browser desktop/CUA/DuckDB/enterprise)
        -> healthcheck a http://127.0.0.1:8799/ con reintentos
@@ -81,24 +83,37 @@ Se conserva el código original completo en el fork. En la APK:
 | WhatsApp | Módulo nuevo: Cloud API oficial necesita webhook HTTPS público (relay seguro); la APK sola no puede recibir webhooks de Meta |
 | `enterprise/` | Excluido del perfil Android OSS por su licencia propietaria |
 
-## Empaquetado pendiente para una APK real
+## Empaquetado en CI (GitHub Actions)
 
-1. Instalar JDK 17 + Android SDK (cmdline-tools, platform 35, build-tools)
-   y Gradle 8.9 (wrapper properties ya están; falta el wrapper jar, que se
-   genera con `gradle wrapper` en una máquina con Gradle).
-2. Build del payload: compilar server + UI, reunir dependencias de
-   producción compatibles con Android ARM64, excluir `enterprise/` y
-   binarios de escritorio, crear `assets/runtime/runtime.zip` +
-   `runtime-manifest.json` con versión.
-3. Obtener/compilar Node >= 24 Android ARM64 y colocarlo como
-   `jniLibs/arm64-v8a/libnode.so` con sus dependencias; verificar SHA-256 y
-   licencias. Nada de binarios enormes ni secretos en git (ya ignorados).
-4. `./gradlew :app:assembleDebug`, instalar en el teléfono de Lenner y
-   probar: primer arranque, extracción, healthcheck, panel, crear bot,
-   memoria tras reiniciar la app y tras reiniciar el teléfono, consumo de
-   RAM/batería, y comportamiento cuando Android mata el proceso.
-5. Nombre propio del derivado (marcas OpenMausBot/MausBot no concedidas),
-   icono, firma release y SBOM/avisos de licencias antes de distribuir.
+`.github/workflows/android-apk.yml` hace todo el empaquetado sin binarios
+en git:
+
+1. `pnpm install --frozen-lockfile --ignore-scripts` (sin descargar
+   Electron) + rebuild de esbuild.
+2. UI: `pnpm exec vite build` -> `dist/`.
+3. Servidor: `OMB_SKIP_ENTERPRISE=1 pnpm build:server` -> `dist-server/`
+   bundleado con esbuild, sin `node_modules` y sin `enterprise/`.
+4. Payload: `node scripts/android/package-runtime.mjs` crea
+   `assets/runtime/runtime.zip` reproducible (`server/` + `ui/` +
+   `skills/` + LICENSE/NOTICE) y `runtime-manifest.json` con versión,
+   entry `server/openmausbot.js` y SHA-256 del payload.
+5. Node: `scripts/android/fetch-termux-node.sh` descarga `nodejs-lts`
+   (>= 24, aarch64/bionic) y sus dependencias del repositorio oficial de
+   Termux, verifica el SHA-256 de cada `.deb` contra el índice Packages,
+   renombra librerías versionadas a `lib*.so`, reescribe DT_NEEDED y pone
+   RUNPATH `$ORIGIN` con patchelf, y deja `libnode.so` + dependencias en
+   `jniLibs/arm64-v8a/` con avisos de licencia. Node no publica binarios
+   Android oficiales; compilar Node con el NDK queda como alternativa si
+   el binario de Termux falla en el dispositivo (rutas PREFIX compiladas,
+   alineación 16 KB y DT_NEEDED deben verificarse en teléfono).
+6. Gradle assembleDebug y verificación de que la APK contiene
+   `assets/runtime/runtime.zip` y `lib/arm64-v8a/libnode.so`.
+
+Pendiente tras una corrida exitosa: instalar en el teléfono de Lenner y
+probar primer arranque, extracción, healthcheck, panel, crear bot, memoria
+tras reiniciar app/teléfono, RAM/batería y muerte del proceso por Android.
+Nombre propio del derivado (marcas no concedidas), icono, firma release y
+SBOM/avisos completos antes de distribuir.
 
 ## Permisos y datos
 

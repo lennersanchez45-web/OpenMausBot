@@ -17,7 +17,7 @@ import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 final class BootstrapManager {
-    static final String DEFAULT_ENTRY = "server/openmausbot.ts";
+    static final String DEFAULT_ENTRY = "server/openmausbot.js";
 
     private final Context context;
 

@@ -174,21 +174,39 @@ public final class RuntimeService extends Service {
             mkdirs(logs);
         }
 
+        File binDir = new File(runtime, "bin");
+        mkdirs(binDir);
+        File nodeLink = new File(binDir, "node");
+        try {
+            if (!nodeLink.exists()) {
+                java.nio.file.Files.createSymbolicLink(
+                        nodeLink.toPath(), node.toPath());
+            }
+        } catch (IOException | UnsupportedOperationException ignored) {
+            // Subprocesses that spawn bare "node" will fail; the server
+            // itself runs via the absolute libnode.so path either way.
+        }
+
         ProcessBuilder builder = new ProcessBuilder(
                 node.getAbsolutePath(),
-                "--experimental-strip-types",
-                new File(runtime, bootstrap.entryPoint()).getAbsolutePath());
+                new File(runtime, bootstrap.entryPoint()).getAbsolutePath(),
+                "serve", "--local",
+                "--port", "8799",
+                "--data-dir", data.getAbsolutePath());
         builder.directory(runtime);
         builder.redirectErrorStream(true);
         Map<String, String> env = builder.environment();
         String nativeDir = getApplicationInfo().nativeLibraryDir;
         env.put("HOME", home.getAbsolutePath());
         env.put("TMPDIR", getCacheDir().getAbsolutePath());
-        env.put("PATH", nativeDir + ":/system/bin");
+        env.put("PATH", new File(runtime, "bin").getAbsolutePath() + ":" + nativeDir + ":/system/bin");
         env.put("LD_LIBRARY_PATH", nativeDir);
         env.put("OMB_DATA_DIR", data.getAbsolutePath());
         env.put("OMB_HOST", "127.0.0.1");
         env.put("OMB_PORT", "8799");
+        env.put("OMB_WEBHOOK_PORT", "8800");
+        env.put("OMB_STATIC_DIR", new File(runtime, "ui").getAbsolutePath());
+        env.put("OMB_SKILLS_DIR", new File(runtime, "skills").getAbsolutePath());
         env.put("OMB_PROFILE", "termux");
         env.put("OMB_RUNTIME", "android-apk");
         env.put("OMB_DISABLE_ELECTRON", "1");
