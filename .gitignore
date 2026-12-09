@@ -46,3 +46,13 @@ deploy/podman/.env
 deploy/podman/.env.*
 !deploy/podman/.env.example
 /.env
+
+# Android: el runtime se genera con scripts/android/*, no se versiona (200+ MB)
+android/**/build/
+android/.gradle/
+android/local.properties
+android/app/src/main/assets/runtime.tar
+build/android-runtime/
+build/termux-cache/
+*.apk
+*.keystore
