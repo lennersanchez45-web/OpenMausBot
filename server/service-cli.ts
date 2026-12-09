@@ -62,6 +62,12 @@ export function runServiceCommand(input: ServiceInstallInput, io: ServiceIo): nu
   if (input.sentinel) return runSentinelService(input, platform, home, io);
   const plan = servicePlan(platform, input.dataDir, home);
   if (!plan) {
+    // Android has neither systemd nor launchd. Termux runs the server from its own
+    // launcher and Termux:Boot, so point at those instead of at a unit file.
+    if (platform === "android") {
+      io.error("Android has no systemd or launchd: start the server with scripts/termux/start.sh (installed as `omb-termux-start`), and copy scripts/termux/boot.sh to ~/.termux/boot for Termux:Boot. See docs/termux.md");
+      return 1;
+    }
     io.error("services are written for Linux (systemd) and macOS (launchd); on Windows, use Task Scheduler to run `openmausbot serve` at startup");
     return 1;
   }

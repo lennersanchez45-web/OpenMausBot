@@ -59,6 +59,17 @@ describe("openmausbot service", () => {
     expect(runServiceCommand({ action: "install", dataDir: dir, port: 8799, script: "/x", node: "/n", platform: "win32" }, io)).toBe(1);
   });
 
+  // Android has neither systemd nor launchd, and a Windows hint would send a
+  // Termux user looking for Task Scheduler: it names the Termux scripts instead.
+  it("on Android points at the Termux launcher and Termux:Boot instead of a unit file", () => {
+    err.length = 0;
+    expect(runServiceCommand({ action: "install", dataDir: dir, port: 8799, script: "/x", node: "/n", platform: "android" }, io)).toBe(1);
+    expect(err.join("\n")).toContain("scripts/termux/start.sh");
+    expect(err.join("\n")).toContain("~/.termux/boot");
+    expect(err.join("\n")).not.toContain("Task Scheduler");
+    expect(existsSync(join(dir, "openmausbot.service"))).toBe(false);
+  });
+
   it("--sentinel writes the scan's own schedule into its own folder, not the data dir, and only prints how to install it", () => {
     const sentinelOut = join(dir, "sentinel-state");
     const dataDir = join(dir, "data");
